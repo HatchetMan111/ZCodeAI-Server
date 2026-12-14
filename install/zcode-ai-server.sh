@@ -7,6 +7,9 @@
 #  ECHTE ZCode-Harness (Open-Source-Repo zai-org/ZCode, Apache 2.0) im
 #  Web-Server-Modus: Browser-UI fürs ganze LAN, Z.ai-Konto-Login im Web-UI
 #  (KEIN API-Key nötig), LAN-Zugriff per Access-Token.
+#  Optional mit --https (eingebauter Caddy-Reverse-Proxy, TLS-Terminierung vor
+#  dem Backend): nötig für iPhone Safari / ZCodeConnect (WKWebView), weil iOS
+#  Web-Apps nur über vertrauenswürdiges HTTPS + wss:// laufen.
 #
 #  Installation (auf dem Proxmox-Host als root):
 #    bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/ZCodeAI-Server/main/install/zcode-ai-server.sh)"
@@ -44,7 +47,17 @@ CT_BRIDGE="vmbr0"
 CT_IP="dhcp"
 CT_GATEWAY=""               # nur bei statischer IP nötig, z. B. 192.168.1.1
 CT_PASSWORD=""              # leer = automatisch generieren
-PORT=8090                   # Web-UI-Port im Container
+PORT=8090                   # Web-UI-Port im Container (Backend, hinter Caddy nur lokal)
+HTTPS_ENABLED=false         # --https: Caddy-Reverse-Proxy mit TLS vor dem Backend
+HTTPS_PORT=""               # leer = 443 (Domain-Modus) bzw. 8443 (LAN/CA-Modus)
+HTTPS_DOMAIN=""             # --domain: öffentliche Domain → Caddy holt Let's-Encrypt-Zertifikat
+TLS_CERT=""                 # --tls-cert / --tls-key: eigenes Zertifikat (Dateien auf dem Proxmox-Host)
+TLS_KEY=""
+HTTP_LAN=false              # --http-lan: mit --https zusätzlich http://<IP>:PORT direkt aufs Backend
+NO_HTTPS=false              # --no-https: HTTPS explizit ausschalten (Update deaktiviert dann Caddy)
+HTTPS_FLAGS_GIVEN=false     # true, sobald eine HTTPS-Option kam (--update erbt sonst den CT-Zustand)
+CADDY_VERSION="2.9.1"       # gepinnte Caddy-Version (GitHub-Release, SHA256 s. u.)
+CADDY_SHA256="0542edbb5ce0d6987de6a37caa2bbc52a42445ec094fb9ba3e605534af5dd898"  # SHA256 des Release-Tarballs v2.9.1 (linux/amd64) – die checksums.txt des Releases passt NICHT zum ausgelieferten Tarball (beide Downloads identisch geprüft)
 UNINSTALL=false
 UPDATE=false
 STATUS_CHECK=false
@@ -242,6 +255,13 @@ parse_args() {
             --gateway)       CT_GATEWAY="${args[$((i+1))]:-}"; i=$((i+2)) ;;
             --password)      CT_PASSWORD="${args[$((i+1))]:-}"; i=$((i+2)) ;;
             --port)          PORT="${args[$((i+1))]:-}"; i=$((i+2)) ;;
+            --https)         HTTPS_ENABLED=true; HTTPS_FLAGS_GIVEN=true; i=$((i+1)) ;;
+            --https-port)    HTTPS_PORT="${args[$((i+1))]:-}"; HTTPS_FLAGS_GIVEN=true; i=$((i+2)) ;;
+            --domain)        HTTPS_DOMAIN="${args[$((i+1))]:-}"; HTTPS_FLAGS_GIVEN=true; i=$((i+2)) ;;
+            --tls-cert)      TLS_CERT="${args[$((i+1))]:-}"; HTTPS_FLAGS_GIVEN=true; i=$((i+2)) ;;
+            --tls-key)       TLS_KEY="${args[$((i+1))]:-}"; HTTPS_FLAGS_GIVEN=true; i=$((i+2)) ;;
+            --http-lan)      HTTP_LAN=true; i=$((i+1)) ;;
+            --no-https)      NO_HTTPS=true; HTTPS_ENABLED=false; HTTPS_FLAGS_GIVEN=true; i=$((i+1)) ;;
             --force)         FORCE_RECREATE=true; i=$((i+1)) ;;
             --yes|-y)        ASSUME_YES=true; i=$((i+1)) ;;
             --update)        UPDATE=true; i=$((i+1)) ;;
@@ -272,6 +292,15 @@ Optionen (hinter dem schließenden Anführungszeichen anhängen, z. B. ... " --i
   --gateway GW     Gateway für statische IP
   --password PW    Root-Passwort (Default: automatisch generiert)
   --port PORT      Web-UI-Port im Container (Default: 8090)
+  --https          HTTPS über eingebauten Caddy-Reverse-Proxy (für iPhone Safari / ZCodeConnect)
+  --https-port N   HTTPS-Port (Default: 443 mit --domain, sonst 8443)
+  --domain NAME    Öffentliche Domain, Caddy holt automatisch ein Let's-Encrypt-Zertifikat
+                   (DNS muss auf den CT zeigen, Ports 80 + 443 vom Internet erreichbar)
+  --tls-cert FILE  Eigenes Zertifikat (mit --tls-key; Dateien liegen auf dem Proxmox-Host)
+  --tls-key FILE   Privater Schlüssel zum eigenen Zertifikat
+  --http-lan       Mit --https: zusätzlich http://<CT-IP>:<PORT> ohne TLS offen halten
+                   (ohne --https ist HTTP-LAN immer aktiv)
+  --no-https       HTTPS explizit ausschalten (beim --update wird Caddy dann deaktiviert)
   --force          Vorhandenen Container mit gleichem Hostname löschen und neu anlegen
   --yes / -y       Rückfragen überspringen
   --update         Harness im bestehenden Container neu bauen (Daten + Token bleiben)
@@ -281,6 +310,78 @@ Optionen (hinter dem schließenden Anführungszeichen anhängen, z. B. ... " --i
 
   Modus:  Install (Default) / --update / --uninstall / --status / --debug
 EOF
+}
+
+# ── HTTPS-Optionen prüfen/normalisieren ────────────────────────────────────
+# --domain/--tls-cert implizieren --https. --https-port bekommt seinen Default
+# (443 im Domain-/ACME-Modus, sonst 8443). Schlägt fehl, bevor irgendwas gebaut wird.
+validate_tls_options() {
+    if $NO_HTTPS && { [[ -n "$HTTPS_DOMAIN" ]] || [[ -n "$TLS_CERT" ]]; }; then
+        die "--no-https widerspricht --domain/--tls-cert – nur eins von beiden angeben."
+    fi
+    if [[ -n "$TLS_CERT" || -n "$TLS_KEY" ]]; then
+        if [[ -z "$TLS_CERT" || -z "$TLS_KEY" ]]; then
+            die "--tls-cert und --tls-key gehören zusammen (beide oder keins)."
+        fi
+        if [[ ! -f "$TLS_CERT" ]]; then
+            die "TLS-Zertifikat nicht gefunden: $TLS_CERT (Pfad auf dem Proxmox-Host)."
+        fi
+        if [[ ! -f "$TLS_KEY" ]]; then
+            die "TLS-Schlüssel nicht gefunden: $TLS_KEY (Pfad auf dem Proxmox-Host)."
+        fi
+        HTTPS_ENABLED=true
+    fi
+    if [[ -n "$HTTPS_DOMAIN" ]]; then
+        HTTPS_ENABLED=true
+        if ! [[ "$HTTPS_DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]]; then
+            die "Ungültige Domain '$HTTPS_DOMAIN' – nur Hostname angeben (ohne Scheme/Port), z. B. zcode.example.de."
+        fi
+        if [[ -n "$TLS_CERT" ]]; then
+            warn "Eigenes Zertifikat angegeben – Caddy nutzt es für '$HTTPS_DOMAIN' und holt KEIN Let's-Encrypt-Zertifikat."
+        fi
+    fi
+    if $NO_HTTPS; then
+        HTTPS_ENABLED=false
+    fi
+    if $HTTPS_ENABLED; then
+        if [[ -z "$HTTPS_PORT" ]]; then
+            if [[ -n "$HTTPS_DOMAIN" && -z "$TLS_CERT" ]]; then
+                HTTPS_PORT=443
+            else
+                HTTPS_PORT=8443
+            fi
+        fi
+        if ! [[ "$HTTPS_PORT" =~ ^[0-9]+$ ]] || [[ "$HTTPS_PORT" -lt 1 || "$HTTPS_PORT" -gt 65535 ]]; then
+            die "Ungültiger --https-port '$HTTPS_PORT'."
+        fi
+        if [[ "$HTTPS_PORT" == "$PORT" ]]; then
+            die "--https-port ($HTTPS_PORT) darf nicht gleich dem Backend-Port (--port $PORT) sein."
+        fi
+    fi
+}
+
+# Öffentliche HTTPS-Basis-URL des CT (Domain-Modus ohne Portangabe bei 443).
+https_base_url() {
+    local ip="$1"
+    if [[ -n "$HTTPS_DOMAIN" ]]; then
+        if [[ "$HTTPS_PORT" == "443" ]]; then
+            echo "https://${HTTPS_DOMAIN}"
+        else
+            echo "https://${HTTPS_DOMAIN}:${HTTPS_PORT}"
+        fi
+    else
+        echo "https://${ip}:${HTTPS_PORT}"
+    fi
+}
+
+# Host für die HTTPS-Probe (muss zur Site im Caddyfile passen; Domain oder CT-IP)
+https_probe_host() {
+    local ip="$1"
+    if [[ -n "$HTTPS_DOMAIN" ]]; then
+        echo "$HTTPS_DOMAIN"
+    else
+        echo "$ip"
+    fi
 }
 
 # ── In-Container-Setup-Script (idempotent) ─────────────────────────────────
@@ -364,6 +465,8 @@ done
 grep -q "localProjectHost" packages/server/src/entry-http.ts
 grep -q "insecureContextCryptoPolyfill" packages/web/src/main.tsx
 grep -q "createDirectory" packages/services/src/project/contract.ts
+grep -q "isSecureLiteRequest" packages/server/src/http.ts
+grep -q "viewport-fit=cover" packages/web/index.html
 echo "    Patches angewendet und geprüft"
 
 echo ">>> Workspace-Abhängigkeiten installieren (gefiltert – ohne Desktop/Electron) ..."
@@ -410,10 +513,78 @@ fi
 chmod 600 /opt/zcode-ai/data/access-token
 ACCESS_TOKEN=\$(cat /opt/zcode-ai/data/access-token)
 
+# Backend-Bind: mit HTTPS (ohne --http-lan) nur lokal – der einzige Eingang ist
+# dann Caddy (TLS). Ohne HTTPS bleibt alles beim alten LAN-Verhalten (0.0.0.0).
+BACKEND_HOST="0.0.0.0"
+if [[ "${HTTPS_ENABLED}" == "true" && "${HTTP_LAN}" != "true" ]]; then
+    BACKEND_HOST="127.0.0.1"
+fi
+
 echo ">>> systemd-Unit installieren (aus dem Installer-Tarball) ..."
 install -m 600 /tmp/zcode-ai-src/app/zcode-ai-server.service /etc/systemd/system/zcode-ai-server.service
-sed -i "s/^ExecStart=.*/ExecStart=\/opt\/node24\/bin\/node \/opt\/zcode-ai\/runtime\/current\/bin\/zcode.mjs --web --host 0.0.0.0 --port ${PORT} --workspace \/opt\/zcode-ai\/workspaces --token \${ACCESS_TOKEN}/" /etc/systemd/system/zcode-ai-server.service
+sed -i "s/^ExecStart=.*/ExecStart=\/opt\/node24\/bin\/node \/opt\/zcode-ai\/runtime\/current\/bin\/zcode.mjs --web --host \${BACKEND_HOST} --port ${PORT} --workspace \/opt\/zcode-ai\/workspaces --token \${ACCESS_TOKEN}/" /etc/systemd/system/zcode-ai-server.service
 systemctl daemon-reload
+
+echo ">>> HTTPS-Modus: ${HTTPS_ENABLED} (Caddy-Proxy vor Backend-Port ${PORT}) ..."
+if [[ "${HTTPS_ENABLED}" == "true" ]]; then
+    echo ">>> Caddy ${CADDY_VERSION} installieren (offizielles GitHub-Release, gepinnte SHA256) ..."
+    # Die mitgelieferte checksums.txt wird NICHT verwendet: sie passt nachweislich
+    # nicht zum ausgelieferten Tarball (Release-Assets wurden neu gepackt).
+    # Stattdessen: im Installer gepinnte SHA256 + Versions-Check des Binarys.
+    CADDY_TARBALL="caddy_${CADDY_VERSION}_linux_amd64.tar.gz"
+    curl -fSL --retry 3 "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/\${CADDY_TARBALL}" -o "/tmp/\${CADDY_TARBALL}"
+    echo "${CADDY_SHA256}  /tmp/\${CADDY_TARBALL}" | sha256sum -c - || { echo "FEHLER: SHA256-Prüfung für \${CADDY_TARBALL} fehlgeschlagen (Release-Asset geändert? CADDY_SHA256-Pin im Installer aktualisieren)"; exit 12; }
+    rm -rf /tmp/caddy-extract && mkdir -p /tmp/caddy-extract
+    tar -xzf "/tmp/\${CADDY_TARBALL}" -C /tmp/caddy-extract caddy
+    install -m 0755 /tmp/caddy-extract/caddy /usr/local/bin/caddy
+    rm -rf /tmp/caddy-extract "/tmp/\${CADDY_TARBALL}"
+    /usr/local/bin/caddy version | grep -q "^v${CADDY_VERSION} " || { echo "FEHLER: installierte Caddy-Version ist nicht v${CADDY_VERSION}"; exit 12; }
+
+    echo ">>> Caddyfile erzeugen (Site abhängig vom TLS-Modus) ..."
+    install -m 0644 /tmp/zcode-ai-src/app/caddy.service /etc/systemd/system/caddy.service
+    mkdir -p /etc/caddy /var/log/caddy
+    # Modus internal = Caddy-eigene CA (LAN-IP/Hostname als SAN). Modus cert =
+    # eigenes Zertifikat (Dateien kamen per pct push nach /root/tls.*). Modus
+    # domain = Caddy holt selbst ein Let's-Encrypt-Zertifikat (ACME, Port 80/443).
+    CT_IP_ADDR=\$(hostname -I | awk '{print \$1}')
+    HTTPS_MODE="internal"; TLS_LINE="tls internal"; SITE=""
+    if [[ -f /root/tls.crt && -f /root/tls.key ]]; then
+        HTTPS_MODE="cert"
+        TLS_LINE="tls /etc/caddy/tls.crt /etc/caddy/tls.key"
+        install -m 0644 /root/tls.crt /etc/caddy/tls.crt
+        install -m 0600 /root/tls.key /etc/caddy/tls.key
+    fi
+    if [[ -n "${HTTPS_DOMAIN}" ]]; then
+        SITE="${HTTPS_DOMAIN}"
+        if [[ "${HTTPS_PORT}" != "443" ]]; then
+            SITE="${HTTPS_DOMAIN}:${HTTPS_PORT}"
+        fi
+        if [[ "\$HTTPS_MODE" == "internal" ]]; then
+            HTTPS_MODE="domain"; TLS_LINE=""
+        fi
+    else
+        SITE="\$(hostname):${HTTPS_PORT}, \${CT_IP_ADDR}:${HTTPS_PORT}"
+    fi
+    sed -e "s|__SITE__|\${SITE}|" \
+        -e "s|__TLS_LINE__|\${TLS_LINE}|" \
+        -e "s|__BACKEND__|127.0.0.1:${PORT}|" \
+        /tmp/zcode-ai-src/app/Caddyfile.template > /etc/caddy/Caddyfile
+    # Low Ports (80/443 im Domain-Modus) im unprivilegierten LXC freischalten –
+    # schlägt im CT fehl, deckt die Unit es über CAP_NET_BIND_SERVICE ab.
+    sysctl -w net.ipv4.ip_unprivileged_port_start=0 >/dev/null 2>&1 || true
+    /usr/local/bin/caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+    printf 'mode=%s port=%s domain=%s\n' "\$HTTPS_MODE" "${HTTPS_PORT}" "${HTTPS_DOMAIN}" > /opt/zcode-ai/data/https-mode
+    systemctl daemon-reload
+    systemctl enable --now caddy.service
+    echo ">>> HTTPS aktiv (Modus: \$HTTPS_MODE, Site: \${SITE})"
+else
+    # --update ohne HTTPS-Flags: einen früher aktivierten Proxy sauber abschalten.
+    if systemctl cat caddy.service >/dev/null 2>&1; then
+        echo ">>> Deaktiviere vorhandenen Caddy (diese Installation läuft ohne --https) ..."
+        systemctl disable --now caddy.service || true
+    fi
+    rm -f /opt/zcode-ai/data/https-mode
+fi
 
 # Aufräumen erst NACH allen installs
 rm -rf /tmp/zcode-ai-src /tmp/zcode-ai-installer.tar.gz
@@ -434,6 +605,13 @@ run_inner_setup() {
                | awk '{print $2}' | grep -v '^127\.' | head -1 || true)
     write_inner_script
     pct push "$ct_id" "$TMP_DIR/setup-inner.sh" /root/setup-inner.sh
+    # Eigenes TLS-Zertifikat (falls angegeben) – das Inner-Script installiert
+    # die Dateien erst nach /etc/caddy (mit Berechtigungen 644/600).
+    if [[ -n "$TLS_CERT" && -n "$TLS_KEY" ]]; then
+        pct push "$ct_id" "$TLS_CERT" /root/tls.crt
+        pct push "$ct_id" "$TLS_KEY" /root/tls.key
+        info "Eigenes TLS-Zertifikat in den Container kopiert ($TLS_CERT + Schlüssel)"
+    fi
     # ALLES läuft im inner-Script (inkl. curl-Install + Tarball-Download) –
     # das nackte Debian-Template hat kein curl, pct exec curl → Exit 127!
     # Grube (tee-Pipe): ohne exit ${PIPESTATUS[0]} frisst die Pipe den inner-
@@ -503,6 +681,56 @@ web_stack_probe() {
     return 0
 }
 
+# HTTPS-Probe durch den Caddy-Proxy: UI (200 + id="root"), API ohne Token (401)
+# und wss-Handshake (101). Läuft IM Container gegen 127.0.0.1, zwingt per
+# --resolve den Site-Namen (Domain bzw. CT-IP), damit SNI/Site-Auswahl stimmt.
+HTTPS_PROBE_SCRIPT='#!/usr/bin/env bash
+set -u
+PORT="${1:-8443}"
+URL_HOST="${2:-127.0.0.1}"
+BASE="https://${URL_HOST}:${PORT}"
+RESOLVE="${URL_HOST}:${PORT}:127.0.0.1"
+TOKEN="$(cat /opt/zcode-ai/data/access-token 2>/dev/null || true)"
+fails=0
+report() { if [ "$1" = "ok" ]; then echo "  ✔ $2"; else echo "  ✘ $2"; fails=$((fails + 1)); fi; }
+
+ui_code=$(curl -sk --resolve "$RESOLVE" -o /tmp/zcode-https-probe-index.html -w "%{http_code}" --max-time 10 "$BASE/" || true)
+if [ "$ui_code" = "200" ] && grep -q "id=\"root\"" /tmp/zcode-https-probe-index.html 2>/dev/null; then
+    report ok "HTTPS-UI liefert index.html (HTTP ${ui_code})"
+else
+    report fail "HTTPS-UI liefert kein vollständiges index.html (HTTP ${ui_code:-000})"
+fi
+
+noauth=$(curl -sk --resolve "$RESOLVE" -o /dev/null -w "%{http_code}" --max-time 10 "$BASE/api/server-info" || true)
+if [ "$noauth" = "401" ]; then
+    report ok "API ohne Token auch über HTTPS gesperrt (HTTP 401)"
+else
+    report fail "API ohne Token über HTTPS antwortet mit ${noauth:-000} statt 401"
+fi
+
+ws_code=$(curl -sk --resolve "$RESOLVE" -o /dev/null -w "%{http_code}" --max-time 5 \
+    -H "Connection: Upgrade" -H "Upgrade: websocket" \
+    -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
+    "$BASE/ws?token=${TOKEN}" || true)
+if [ "$ws_code" = "101" ]; then
+    report ok "WebSocket-Handshake über HTTPS (wss) erfolgreich (HTTP 101)"
+else
+    report fail "WebSocket-Handshake über HTTPS fehlgeschlagen (HTTP ${ws_code:-000})"
+fi
+
+exit "$fails"'
+
+https_stack_probe() {
+    local ct_id="$1" url_host="$2"
+    printf '%s\n' "$HTTPS_PROBE_SCRIPT" > "$TMP_DIR/httpsprobe.sh"
+    if ! pct push "$ct_id" "$TMP_DIR/httpsprobe.sh" /tmp/zcode-https-probe.sh >/dev/null 2>&1; then
+        err "HTTPS-Probe-Script konnte nicht in den Container kopiert werden"
+        return 1
+    fi
+    pct exec "$ct_id" -- bash /tmp/zcode-https-probe.sh "$HTTPS_PORT" "$url_host" || return 1
+    return 0
+}
+
 verify_installation() {
     local ct_id="$1" tries=0 out=""
 
@@ -536,6 +764,30 @@ verify_installation() {
         fi
         sleep 2
     done
+
+    # HTTPS-Stack (Caddy vor dem Backend) gesondert prüfen – im Domain-Modus
+    # kann die erste Let's-Encrypt-Ausstellung etwas dauern → großzügig pollen.
+    if [[ "$HTTPS_ENABLED" == "true" ]]; then
+        local https_host https_tries=0
+        https_host=$(https_probe_host "$(get_ct_ip "$ct_id")")
+        while true; do
+            if out=$(https_stack_probe "$ct_id" "$https_host" 2>&1); then
+                echo "$out"
+                ok "HTTPS-Stack vollständig: UI + API (nur mit Token) + wss über Caddy"
+                break
+            fi
+            https_tries=$((https_tries + 1))
+            if [[ $https_tries -ge 90 ]]; then
+                echo "$out"
+                local hint=""
+                if [[ -n "$HTTPS_DOMAIN" && -z "$TLS_CERT" ]]; then
+                    hint="  Domain-Modus: zeigt DNS auf den Container und sind Ports 80 + ${HTTPS_PORT} aus dem Internet erreichbar? (Let's Encrypt braucht Port 80 zur Ausstellung.)\n"
+                fi
+                die "HTTPS-Stack antwortet nicht vollständig (siehe ✘-Zeilen oben).\n${hint}  Debug: pct exec $ct_id -- journalctl -u caddy -e"
+            fi
+            sleep 2
+        done
+    fi
 }
 
 # ── Zusammenfassung ────────────────────────────────────────────────────────
@@ -554,7 +806,23 @@ print_summary() {
 
     echo ""
     echo -e "  ${GREEN}${BOLD}════════════════════════════════════════════════════════════${NC}"
-    echo -e "  ${GREEN}  🌐 Web-UI:    http://${ct_ip}:${PORT}/?token=${access_token}${NC}"
+    if [[ "$HTTPS_ENABLED" == "true" ]]; then
+        echo -e "  ${GREEN}${BOLD}══ HTTPS aktiv (Caddy-Proxy) ══════════════════════════════${NC}"
+        echo -e "  ${GREEN}  🔐 Web-UI:    $(https_base_url "$ct_ip")/?token=${access_token}${NC}"
+        echo -e "  ${GREEN}  📱 iPhone:    obige URL in Safari oder ZCodeConnect öffnen (inkl. ?token=…)"
+        if [[ -z "$HTTPS_DOMAIN" && -z "$TLS_CERT" ]]; then
+            echo -e "  ${GREEN}  🔑 CA-Zert.:  pct exec ${CT_ID} -- cat /root/.local/share/caddy/pki/authorities/local/root.crt"
+            echo -e "                Datei aufs iPhone übertragen (AirDrop/Mail), Profil installieren und unter"
+            echo -e "                Einstellungen → Allgemein → Info → Zertifikatvertrauen aktivieren."
+        fi
+        if [[ "$HTTP_LAN" == "true" ]]; then
+            echo -e "  ${GREEN}  🌐 HTTP-LAN:  http://${ct_ip}:${PORT}/?token=${access_token} (zusätzlich aktiv, --http-lan)${NC}"
+        else
+            echo -e "  ${GREEN}  🌐 HTTP-LAN:  aus (Backend nur lokal hinter Caddy – für HTTP-LAN: Update mit --https --http-lan)${NC}"
+        fi
+    else
+        echo -e "  ${GREEN}  🌐 Web-UI:    http://${ct_ip}:${PORT}/?token=${access_token}${NC}"
+    fi
     echo -e "  ${GREEN}  🔑 Token:     ${access_token}${NC}"
     echo -e "  ${GREEN}  🐚 Terminal:  pct enter ${CT_ID}${NC}"
     if [[ -n "$CT_PASSWORD" ]]; then
@@ -592,6 +860,7 @@ print_summary() {
 # ── Install ────────────────────────────────────────────────────────────────
 do_install() {
     header "⚡ Installiere ZCode AI Server (LXC, echtes Harness @ ${ZCODE_VERSION})"
+    validate_tls_options
 
     if [[ $EUID -ne 0 ]]; then
         die "Bitte als root ausführen (auf dem Proxmox-Host)."
@@ -689,6 +958,21 @@ do_update() {
     ensure_ct_running "$ct_id"
     verify_ct_dns "$ct_id"
 
+    # Keine HTTPS-Flags angegeben → bisherigen Modus aus dem CT übernehmen
+    # (Marker /opt/zcode-ai/data/https-mode). Mit Flags gilt der neue Aufruf;
+    # eigenes Zertifikat wird dann frisch in den CT kopiert.
+    if ! $HTTPS_FLAGS_GIVEN; then
+        local https_marker=""
+        https_marker=$(pct exec "$ct_id" -- cat /opt/zcode-ai/data/https-mode 2>/dev/null || true)
+        if [[ -n "$https_marker" ]]; then
+            HTTPS_ENABLED=true
+            HTTPS_PORT=$(printf '%s' "$https_marker" | awk '{for(i=1;i<=NF;i++) if($i ~ /^port=/) {sub(/^port=/,"",$i); print $i}}')
+            HTTPS_DOMAIN=$(printf '%s' "$https_marker" | awk '{for(i=1;i<=NF;i++) if($i ~ /^domain=/) {sub(/^domain=/,"",$i); print $i}}')
+            info "HTTPS-Modus aus dem Container übernommen (Port ${HTTPS_PORT}${HTTPS_DOMAIN:+, Domain ${HTTPS_DOMAIN}})."
+        fi
+    fi
+    validate_tls_options
+
     run_inner_setup "$ct_id"
     verify_installation "$ct_id"
 
@@ -768,6 +1052,29 @@ do_status() {
         token=$(pct exec "$ct_id" -- cat /opt/zcode-ai/data/access-token 2>/dev/null || true)
         if [[ -n "$token" ]]; then
             info "Token-URL: http://${ip}:${PORT}/?token=${token}"
+        fi
+        # HTTPS-Zustand steht im Marker des CT (vom Inner-Setup geschrieben) –
+        # so zeigt --status auch ohne HTTPS-Flags im Aufruf den echten Stand.
+        local https_marker_saved marker_port marker_domain
+        https_marker_saved=$(pct exec "$ct_id" -- cat /opt/zcode-ai/data/https-mode 2>/dev/null || true)
+        if [[ -n "$https_marker_saved" ]]; then
+            marker_port=$(printf '%s' "$https_marker_saved" | awk '{for(i=1;i<=NF;i++) if($i ~ /^port=/) {sub(/^port=/,"",$i); print $i}}')
+            marker_domain=$(printf '%s' "$https_marker_saved" | awk '{for(i=1;i<=NF;i++) if($i ~ /^domain=/) {sub(/^domain=/,"",$i); print $i}}')
+            local saved_enabled="$HTTPS_ENABLED" saved_port="$HTTPS_PORT" saved_domain="$HTTPS_DOMAIN"
+            HTTPS_PORT="${marker_port:-8443}"; HTTPS_DOMAIN="$marker_domain"
+            if pct exec "$ct_id" -- systemctl is-active --quiet caddy.service 2>/dev/null; then
+                ok "HTTPS:       Caddy läuft – $(https_base_url "$ip")  (Token-URL: $(https_base_url "$ip")/?token=${token})"
+            else
+                err "HTTPS:       Caddy läuft NICHT (Logs: pct exec $ct_id -- journalctl -u caddy -e)"
+            fi
+            if out=$(https_stack_probe "$ct_id" "$(https_probe_host "$ip")" 2>&1); then
+                echo "$out"
+                ok "HTTPS-Stack: UI + API (nur mit Token) + wss in Ordnung"
+            else
+                echo "$out"
+                err "HTTPS-Stack: unvollständig (siehe ✘-Zeilen oben)"
+            fi
+            HTTPS_ENABLED="$saved_enabled"; HTTPS_PORT="$saved_port"; HTTPS_DOMAIN="$saved_domain"
         fi
     else
         warn "Container hat keine IP (läuft er?)."

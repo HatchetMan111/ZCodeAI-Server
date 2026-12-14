@@ -4,6 +4,8 @@ Das **echte ZCode-Harness** (das Open-Source-Repo [zai-org/ZCode](https://github
 
 **Kein API-Key nötig:** der Modell-Zugang läuft über den **Z.ai-Konto-Login** direkt im Web-UI („Connect to Z.ai"), wie in der Desktop-App. Der LAN-Zugriff ist per **Access-Token** geschützt, den der Installer ausgibt.
 
+**Optional mit HTTPS** (`--https`, eingebauter Caddy-Reverse-Proxy): nötig, damit die Web-UI auch auf dem **iPhone (Safari)** und in **ZCodeConnect** (iOS-App, WKWebView) läuft – iOS verlangt für Web-Apps vertrauenswürdiges HTTPS + `wss://`, und nur im Secure Context gehen Datei-Anhänge, Clipboard & Co. Der Installer prüft den kompletten HTTPS-Stack (UI + API + WebSocket) selbst mit.
+
 > Was das ist: die Agent-CLI des offiziellen ZCode-Repos im Web-Server-Modus
 > (`zcode --web --host 0.0.0.0`) – dasselbe Harness wie in der Desktop-App
 > (Agent, Terminal, Git, Datei-Tools), nur mit Browser-UI. Die CLI wird im
@@ -40,6 +42,21 @@ Das Script:
 ... " --id 210 --port 8090 --memory 16384 --rootfs 64 --ip 192.168.1.50/24 --gateway 192.168.1.1
 ```
 
+**Mit HTTPS** (für iPhone Safari / ZCodeConnect) – drei Modi, `--https` allein genügt für den LAN-Modus:
+
+```bash
+# LAN mit Caddy-eigener CA auf https://<CT-IP>:8443 (iPhone muss die CA einmal vertrauen, s. u.)
+... " --https
+
+# Öffentliche Domain mit automatischem Let's-Encrypt-Zertifikat (DNS → CT, Ports 80+443 offen)
+... " --https --domain zcode.example.de
+
+# Eigenes Zertifikat (Dateien auf dem Proxmox-Host) – z. B. fürs Heimnetz mit interner CA
+... " --https --tls-cert /etc/ssl/zcode.crt --tls-key /etc/ssl/zcode.key
+```
+
+Mit `--https` bindet das Backend nur noch auf `127.0.0.1` im Container, der einzige Eingang ist Caddy. Wer zusätzlich das alte `http://<IP>:8090` offen halten will, nimmt `--http-lan` dazu. Details: Abschnitt [HTTPS-Modus](#-https-modus-iphone-safari--zcodeconnect) unten.
+
 ## 🔑 Erste Schritte (ohne API-Key)
 
 1. Die ausgegebene URL öffnen: `http://<CT-IP>:8090/?token=<ACCESS-TOKEN>`
@@ -59,7 +76,7 @@ Chat, Agent, Projekt- und Ordnerverwaltung funktionieren normal. Was **nicht**
 geht: Browser-Funktionen, die einen Secure Context verlangen – konkret
 Datei-Anhänge (Upload/Einfügen), weil `crypto.subtle` fehlt. Zwei Wege:
 
-- **HTTPS** davor (Reverse Proxy, z. B. Caddy/nginx mit Zertifikat), oder
+- **HTTPS-Modus des Installers** (`--https`, Caddy im Container – siehe nächster Abschnitt), oder
 - **SSH-Tunnel** vom eigenen Rechner (dann ist `localhost` Secure Context):
   `ssh -N -L 8090:<CT-IP>:8090 root@<PROXMOX-IP>` und
   `http://localhost:8090/?token=<TOKEN>` öffnen
@@ -67,16 +84,54 @@ Datei-Anhänge (Upload/Einfügen), weil `crypto.subtle` fehlt. Zwei Wege:
 `crypto.randomUUID` (nötig fürs Senden) wird vom Patch auch ohne HTTPS
 bereitgestellt – deshalb funktioniert Chatten im LAN trotzdem.
 
+## 🔐 HTTPS-Modus (iPhone Safari & ZCodeConnect)
+
+```bash
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/ZCodeAI-Server/main/install/zcode-ai-server.sh)" --https
+```
+
+Der Installer installiert zusätzlich [Caddy](https://caddyserver.com) (gepinnte Version + SHA256-Prüfung) im Container. Caddy terminiert TLS und reicht alles – Seite, API und WebSocket-Upgrades (`/ws` wird zu `wss://`) – ans Backend auf `127.0.0.1` durch. Das Backend ist dann von außen **nicht** mehr direkt erreichbar. Drei TLS-Modi:
+
+| Modus | So geht's | Zertifikat | Fürs iPhone nötig |
+| --- | --- | --- | --- |
+| **LAN-CA** (Default) | `--https` | Caddy-eigene CA für CT-IP + Hostname, Port **8443** | CA-Profil einmalig installieren + vertrauen (Schritte unten) |
+| **Domain/ACME** | `--https --domain zcode.example.de` | Let's Encrypt automatisch, Port **443** | nichts – öffentlich vertrauenswürdig |
+| **Eigenes Zertifikat** | `--https --tls-cert DATEI --tls-key DATEI` | dein Zertifikat (Dateien auf dem Proxmox-Host) | nur wenn deine CA privat ist: diese einmal vertrauen |
+
+Optionen: `--https-port N` (Default 443 im Domain-Modus, sonst 8443), `--domain NAME`, `--tls-cert/--tls-key`, `--http-lan` (zusätzlich `http://<IP>:<PORT>` offen halten). Wichtig: `--update` übernimmt den HTTPS-Modus aus dem Container, wenn im Aufruf **keine** HTTPS-Option steht; mit Optionen gilt der neue Aufruf.
+
+### 📱 iPhone: ZCode in Safari öffnen
+
+1. Installer-Zusammenfassung zeigt die `https://…/?token=…`-URL – diese URL (mit Token!) im **Safari** öffnen.
+2. Im **LAN-CA-Modus** warnt Safari zuerst („Nicht sicher"/Zertifikat unbekannt) – das ist der Punkt, wo die Caddy-CA einmal aufs iPhone muss:
+   ```bash
+   pct exec <CT-ID> -- cat /root/.local/share/caddy/pki/authorities/local/root.crt > caddy-root.crt
+   ```
+   Die Datei aufs iPhone übertragen (AirDrop/Mail/Dateien-App), tippen → Profil installieren, danach **Einstellungen → Allgemein → Info → Zertifikatvertrauens-Einstellungen** und dort die neue CA auf „voll vertraut" stellen. Danach lädt Safari die Seite ohne Warnung.
+3. Im **Domain-Modus** ist nichts davon nötig – Safari vertraut Let's Encrypt ab Werk.
+
+### 📲 ZCodeConnect (iOS-App)
+
+In der App als Server-URL die **HTTPS-URL inkl. `?token=<ACCESS-TOKEN>`** aus der Installer-Zusammenfassung eintragen (nicht `http://`). Die App ist eine WebView (WKWebView) und verhält sich wie Safari: Im LAN-CA-Modus muss die Caddy-CA wie oben im iOS-Profil installiert **und** unter „Zertifikatvertrauens-Einstellungen" aktiviert sein, sonst verweigert die WebView den TLS-Handshake. Mit Domain-Zertifikat läuft sie ohne Zusatzschritte.
+
+Was der HTTPS-Modus auf dem iPhone konkret repariert:
+
+- **Secure Context:** `crypto.subtle` (Anhänge), Clipboard und Kamera-/Dateizugriff funktionieren.
+- **WebSocket:** Die UI baut die URL protokollbewusst (`wss://` bei HTTPS-Seiten) – über Caddy kommt der Upgrade sauber durch (der Installer prüft 101).
+- **Session-Cookie:** Das Token-Cookie bekommt hinter dem Proxy das `Secure`-Flag (Patch 0004) – iOS sendet es nur noch über TLS.
+- **Layout:** `viewport-fit=cover` + 16px-Mindestschrift in Eingabefeldern auf Touch-Geräten – kein Auto-Zoom beim Tippen ins Chat-Feld, kein Sprung unter Notch/Dynamic Island; „Zum Home-Bildschirm" startet als Standalone-Web-App.
+
 ## 🩹 Was die Patches beheben
 
 Der Installer klont upstream `v3.17.2` unverändert und wendet danach
-`patches/0001`–`0003` an (Details: [`patches/README.md`](patches/README.md)):
+`patches/0001`–`0004` an (Details: [`patches/README.md`](patches/README.md)):
 
 | Patch | Vorher (im Browser reproduziert) |
 | --- | --- |
 | `0001-local-project-host` | „Failed to get system info", Projekt anlegen scheitert (`project.host-offline`/`host-immutable`) |
 | `0002-insecure-context-crypto` | LAN: „Failed to send. Try again later." (Draft-Session scheitert an fehlendem `crypto.randomUUID`) |
 | `0003-create-directory` | Kein Weg, im Ordner-Dialog einen Ordner anzulegen |
+| `0004-ios-https` | Token-Cookie ohne `Secure`-Flag hinter HTTPS-Proxy; iOS-Safari zoomt beim Tippen ins Chat-Feld, Home-Screen-Start ohne Standalone-Verhalten |
 
 Der Installer prüft nach dem Anwenden Marker in den Zieldateien und bricht bei
 einem nicht passenden Patch mit Exit 11 ab, statt eine kaputte UI auszuliefern.
@@ -109,6 +164,8 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/ZCodeAI-S
 
 ```
 Browser (LAN) ──http──▶ LXC "zcode-ai-server" (Debian 12, unprivileged, 4 vCPU/8 GB, onboot=1)
+   optional: ──https──▶ Caddy-Reverse-Proxy (systemd: caddy.service, TLS-Terminierung,
+                          wss-Upgrades) ──http──▶ 127.0.0.1:8090 (Backend nur lokal)
                           ├─ systemd: zcode-ai-server.service
                           │    ExecStart: /opt/node24/bin/node
                           │      /opt/zcode-ai/runtime/current/bin/zcode.mjs
@@ -121,6 +178,7 @@ Browser (LAN) ──http──▶ LXC "zcode-ai-server" (Debian 12, unprivileged
 ```
 
 - **Quelle:** [zai-org/ZCode](https://github.com/zai-org/ZCode) (Apache 2.0), Tag `v3.17.2` gepinnt (`ZCODE_VERSION` oben im Installer)
+- **HTTPS (optional):** Caddy 2.9.1 als systemd-Service im Container (`app/Caddyfile.template` + `app/caddy.service`), TLS per eigener CA (LAN), Let's Encrypt (`--domain`) oder eigenem Zertifikat (`--tls-cert/--tls-key`); gepinnte SHA256-Prüfung des Release-Tarballs
 - **Patches:** `patches/*.patch` werden nach dem Clone per `git apply` eingespielt (siehe oben)
 - **Build im CT:** `pnpm install --filter …` (ohne `@zcode/desktop` → kein Electron) + `tsc -p packages/shared` + `node scripts/build-zcode.mjs`
 - **Runtime:** eigenes node_modules (inkl. `@lydell/node-pty-linux-x64`-Prebuilds), nur System-Node nötig
@@ -145,8 +203,12 @@ Browser (LAN) ──http──▶ LXC "zcode-ai-server" (Debian 12, unprivileged
 | „Failed to send. Try again later." | Alter Stand ohne Patch 0002 (LAN-HTTP, `crypto.randomUUID` fehlt) → `--update` |
 | Ordner-Dialog ohne „New folder" | Alter Stand ohne Patch 0003 → `--update` |
 | „Provider authentication failed." | Kein/abgelaufener Z.ai-Login – im UI neu anmelden (kein Installer-Problem) |
-| Anhänge lassen sich nicht hochladen/einfügen | `http://<IP>` ist kein Secure Context → HTTPS oder SSH-Tunnel auf `localhost` (siehe oben) |
+| Anhänge lassen sich nicht hochladen/einfügen | `http://<IP>` ist kein Secure Context → Installer mit `--https` installieren oder SSH-Tunnel auf `localhost` (siehe oben) |
 | Nach Reload ist kein Projekt ausgewählt | Der Composer zeigt „Select project" – Projekt einmal im Menü wählen |
+| iPhone/Safari: Zertifikatswarnung oder Seite lädt nicht (LAN-CA-Modus) | Caddy-CA ist auf dem iPhone noch nicht vertraut → `root.crt` aus `/root/.local/share/caddy/pki/authorities/local/` übertragen, Profil installieren **und** in Einstellungen → Allgemein → Info → Zertifikatvertrauen aktivieren |
+| ZCodeConnect lädt nicht / bleibt weiß | In der App muss die **https**-URL inkl. `?token=…` stehen (nicht `http://`). Im LAN-CA-Modus zusätzlich die Caddy-CA im iOS-Profil vertrauen (s. o.). Logs: `pct exec <ID> -- journalctl -u caddy -e` |
+| Domain-Modus: Zertifikat kommt nicht, `--verify` meldet HTTPS-Fehler | DNS zeigt nicht auf den CT oder Port 80/443 ist aus dem Internet nicht erreichbar (Let's Encrypt braucht Port 80). Logs: `pct exec <ID> -- journalctl -u caddy -e` |
+| Nach `--update` ist HTTPS weg | `--update` ohne HTTPS-Optionen übernimmt den Modus aus dem CT (Marker-Datei). Sobald eine HTTPS-Option im Aufruf steht, gilt der neue Aufruf; zum Abschalten explizit `--no-https` angeben (Caddy wird dann deaktiviert, HTTP-LAN wieder aktiv) |
 
 ## ⚠️ Haftung
 

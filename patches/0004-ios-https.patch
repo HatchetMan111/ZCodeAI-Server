@@ -1,0 +1,99 @@
+diff --git a/packages/server/src/http.ts b/packages/server/src/http.ts
+index 3b255a92..4b87c518 100644
+--- a/packages/server/src/http.ts
++++ b/packages/server/src/http.ts
+@@ -242,6 +242,20 @@ function parseCookieHeader(header: string | undefined): Map<string, string> {
+   return cookies;
+ }
+ 
++/**
++ * Erkennt, ob die Anfrage über HTTPS kam – direkt oder über einen
++ * TLS-terminierenden Reverse-Proxy (z. B. Caddy, der X-Forwarded-Proto setzt).
++ * Der Node-Server selbst sieht hinter dem Proxy nur http://127.0.0.1.
++ * Genutzt, um das Token-Cookie nur im Secure Context mit `Secure` zu setzen
++ * (nötig für iOS Safari / WKWebView-Apps wie ZCodeConnect).
++ */
++function isSecureLiteRequest(c: Context): boolean {
++  if (c.req.url.startsWith("https://")) {
++    return true;
++  }
++  return c.req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase() === "https";
++}
++
+ function hasValidLiteToken(c: Context, token: string): boolean {
+   const authorization = c.req.header("authorization");
+   if (
+@@ -254,7 +268,7 @@ function hasValidLiteToken(c: Context, token: string): boolean {
+   if (url.searchParams.get("token") === token) {
+     c.header(
+       "Set-Cookie",
+-      `${zcodeLiteTokenCookieName}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax`,
++      `${zcodeLiteTokenCookieName}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax${isSecureLiteRequest(c) ? "; Secure" : ""}`,
+     );
+     return true;
+   }
+diff --git a/packages/web/index.html b/packages/web/index.html
+index 50b1c3fd..be3cf446 100644
+--- a/packages/web/index.html
++++ b/packages/web/index.html
+@@ -2,7 +2,18 @@
+ <html lang="en">
+   <head>
+     <meta charset="UTF-8" />
+-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
++    <meta
++      name="viewport"
++      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
++    />
++    <!-- iOS: "Zum Home-Bildschirm" / Standalone-Anzeige + Web-App-Verhalten.
++         viewport-fit=cover stellt env(safe-area-inset-*) für Notch/Dynamic Island bereit. -->
++    <meta name="mobile-web-app-capable" content="yes" />
++    <meta name="apple-mobile-web-app-capable" content="yes" />
++    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
++    <meta name="apple-mobile-web-app-title" content="ZCode" />
++    <link rel="manifest" href="/manifest.json" />
++    <link rel="apple-touch-icon" href="/favicon.ico" />
+     <meta name="theme-color" content="#161616" />
+     <meta name="color-scheme" content="dark" />
+     <!-- Bugfix: Chrome dev 下可能不发 favicon 网络请求；内嵌小尺寸 App 图标，避免标签页回退到默认图标。 -->
+@@ -191,6 +202,22 @@
+         height: auto;
+         color: #ffffff;
+       }
++
++      /* iOS Safari / WKWebView (z. B. ZCodeConnect): kein Pull-to-Refresh über der App,
++         und Formularfelder mindestens 16px – sonst zoomt iOS beim Fokussieren automatisch
++         hinein (Auto-Zoom unter 16px Schriftgröße) und die Ansicht springt aus dem Layout. */
++      html,
++      body {
++        overscroll-behavior: none;
++      }
++
++      @media (pointer: coarse) {
++        input,
++        textarea,
++        select {
++          font-size: 16px !important;
++        }
++      }
+     </style>
+   </head>
+   <body>
+diff --git a/packages/web/public/manifest.json b/packages/web/public/manifest.json
+new file mode 100644
+index 00000000..fe5d748c
+--- /dev/null
++++ b/packages/web/public/manifest.json
+@@ -0,0 +1,12 @@
++{
++  "name": "ZCode",
++  "short_name": "ZCode",
++  "start_url": "/",
++  "scope": "/",
++  "display": "standalone",
++  "background_color": "#161616",
++  "theme_color": "#161616",
++  "icons": [
++    { "src": "/favicon.ico", "sizes": "any", "type": "image/x-icon" }
++  ]
++}

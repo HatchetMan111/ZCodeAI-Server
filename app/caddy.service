@@ -1,0 +1,23 @@
+[Unit]
+Description=ZCode AI Server – Caddy Reverse-Proxy (HTTPS vor dem ZCode-Harness)
+Documentation=https://github.com/HatchetMan111/ZCodeAI-Server
+After=network-online.target zcode-ai-server.service
+Wants=network-online.target zcode-ai-server.service
+
+[Service]
+Type=simple
+User=root
+Environment=HOME=/root
+Environment=XDG_DATA_HOME=/root/.local/share
+ExecStart=/usr/local/bin/caddy run --environ --config /etc/caddy/Caddyfile --adapter caddyfile
+ExecReload=/usr/local/bin/caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile --force
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+# Der Access-Token des Backends schützt API/WebSocket – Caddy terminiert nur TLS
+# und reicht Anfragen (inkl. WebSocket-Upgrades auf /ws → wss://) unverändert durch.
+
+[Install]
+WantedBy=multi-user.target

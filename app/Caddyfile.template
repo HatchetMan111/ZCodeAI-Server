@@ -1,0 +1,18 @@
+{
+	admin off
+}
+
+__SITE__ {
+	__TLS_LINE__
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "same-origin"
+	}
+	reverse_proxy __BACKEND__
+	log {
+		output file /var/log/caddy/zcode-ai-server.log {
+			roll_size 10mb
+			roll_keep 3
+		}
+	}
+}

@@ -1,9 +1,10 @@
 # Patches für zai-org/ZCode v3.17.2
 
-Der Installer klont upstream **exakt** `v3.17.2` und wendet danach diese drei
-Patches an (`git apply`, direkt nach dem Clone). Sie beheben drei Fehler, ohne
-die der Web-Modus nicht benutzbar ist – alle drei wurden reproduziert und nach
-dem Fix im echten Browser (Playwright, LAN-IP **und** `127.0.0.1`) gegengeprüft.
+Der Installer klont upstream **exakt** `v3.17.2` und wendet danach diese vier
+Patches an (`git apply`, direkt nach dem Clone). Sie beheben Fehler, ohne
+die der Web-Modus nicht benutzbar ist – die ersten drei wurden reproduziert und nach
+dem Fix im echten Browser (Playwright, LAN-IP **und** `127.0.0.1`) gegengeprüft;
+0004 ist für den HTTPS-/iOS-Betrieb (Caddy-Proxy + iPhone Safari/ZCodeConnect).
 
 Reihenfolge ist relevant; die Dateien werden alphabetisch angewendet.
 
@@ -59,6 +60,47 @@ also auch kein Projekt, wenn im Container noch kein passender Ordner existiert.
 Der Dialog springt nach dem Anlegen direkt in den neuen Ordner, damit „Choose
 folder“ keine zweite Suche braucht. Ein doppelter Name wird abgelehnt statt
 still wiederverwendet.
+
+## 0004-ios-https.patch
+
+**Symptom:** Hinter einem TLS-terminierenden Reverse-Proxy (Caddy, `--https`
+des Installers) läuft die Web-UI auf dem iPhone nur eingeschränkt: Das
+Token-Cookie wird ohne `Secure`-Flag gesetzt, iOS Safari zoomt beim Tippen
+ins Chat-Feld automatisch herein (Schrift < 16px), und der Start über
+„Zum Home-Bildschirm" verhält sich nicht wie eine Web-App.
+
+**Ursachen:**
+
+- `hasValidLiteToken()` setzt das Cookie immer als
+  `Path=/; HttpOnly; SameSite=Lax` – über HTTPS fehlt `Secure`, d. h. das
+  Cookie würde auch über Klartext-HTTP gesendet (und WKWebView-Apps wie
+  ZCodeConnect behandeln es nicht als reines HTTPS-Cookie).
+- Der Node-Server sieht hinter Caddy nur `http://127.0.0.1` – ob die
+  ursprüngliche Anfrage per HTTPS kam, steht nur im `X-Forwarded-Proto`-Header,
+  den Caddy automatisch setzt.
+- `packages/web/index.html` hatte kein `viewport-fit=cover`, keine
+  Apple-Web-App-Metas und kein Manifest; Eingabefelder sind in der UI
+  kleiner als 16px (iOS-Auto-Zoom).
+
+**Fix:**
+
+- `isSecureLiteRequest(c)` in `packages/server/src/http.ts`: `Secure` wird
+  gesetzt, wenn die Request-URL `https://` ist **oder** `X-Forwarded-Proto`
+  auf `https` zeigt (erster Eintrag bei Komma-Listen). Reines HTTP-LAN bleibt
+  unverändert (kein `Secure`, Cookie funktioniert weiter).
+- `packages/web/index.html`: `viewport-fit=cover`,
+  `apple-mobile-web-app-capable`/`mobile-web-app-capable`,
+  `apple-mobile-web-app-status-bar-style`, `apple-mobile-web-app-title`,
+  Manifest-Link + `apple-touch-icon`; CSS: `overscroll-behavior: none` und
+  auf Touch-Geräten (`pointer: coarse`) 16px-Mindestschrift für
+  `input`/`textarea`/`select` gegen den iOS-Fokus-Zoom.
+- `packages/web/public/manifest.json` (neu): minimaler Web-App-Manifest
+  (`display: standalone`, Theme-Farben) für „Zum Home-Bildschirm".
+
+Die WebSocket-URL der UI ist bereits protokollbewusst (`wss://` bei
+HTTPS-Seiten) – über den Caddy-Proxy terminiert der Upgrade dann auf `wss`.
+Der Installer verifiziert das (101 über HTTPS) und prüft die Patch-Marker
+`isSecureLiteRequest` / `viewport-fit=cover` wie bei den anderen Patches.
 
 ## Patch erneuern (neue ZCODE_VERSION)
 
