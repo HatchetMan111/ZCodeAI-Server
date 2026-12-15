@@ -805,7 +805,9 @@ web_stack_probe() {
 }
 
 # HTTPS-Probe durch den Caddy-Proxy: UI (200 + id="root"), API ohne Token (401)
-# und wss-Handshake (101). Läuft IM Container gegen 127.0.0.1, zwingt per
+# und wss-Handshake (101). Der WS-Check erzwingt HTTP/1.1 – per HTTP/2
+# verhandelt curl das Upgrade anders und bekommt 404 statt 101 (Live-Lauf).
+# Läuft IM Container gegen 127.0.0.1, zwingt per
 # --resolve den Site-Namen (Domain bzw. CT-IP), damit SNI/Site-Auswahl stimmt.
 HTTPS_PROBE_SCRIPT='#!/usr/bin/env bash
 set -u
@@ -831,7 +833,7 @@ else
     report fail "API ohne Token über HTTPS antwortet mit ${noauth:-000} statt 401"
 fi
 
-ws_code=$(curl -sk --resolve "$RESOLVE" -o /dev/null -w "%{http_code}" --max-time 5 \
+ws_code=$(curl -sk --http1.1 --resolve "$RESOLVE" -o /dev/null -w "%{http_code}" --max-time 5 \
     -H "Connection: Upgrade" -H "Upgrade: websocket" \
     -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
     "$BASE/ws?token=${TOKEN}" || true)
