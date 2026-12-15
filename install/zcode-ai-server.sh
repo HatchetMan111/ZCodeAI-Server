@@ -514,7 +514,7 @@ apt-get update -qq
 # npm-Release → pnpm-Postinstall kompiliert per node-gyp (make/g++ nötig);
 # ebenso cpu-features (ssh2). python3 ist im Debian-Template enthalten.
 # xdg-utils: Das Harness öffnet beim Web-Start mit Localhost-Bind (HTTPS-Modus,
-# Backend auf 127.0.0.1) den Browser per `xdg-open` – fehlt das Binary, crasht
+# Backend auf 127.0.0.1) den Browser per 'xdg-open' – fehlt das Binary, crasht
 # der Prozess mit unhandled ENOENT in eine Restart-Schleife (Live-Lauf CT 200).
 apt-get install -y -qq git curl ca-certificates xz-utils tar openssl procps build-essential xdg-utils >/dev/null
 
