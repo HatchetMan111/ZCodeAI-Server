@@ -201,7 +201,16 @@ resolve_target_ct() {
     if $HOSTNAME_EXPLICIT; then
         mapfile -t candidates < <(ct_ids_by_hostname "$CT_HOSTNAME")
     else
-        mapfile -t candidates < <(instance_candidate_ids)
+        # Exakter Default-Hostname gewinnt (plain --update trifft die
+        # Standard-Instanz, auch wenn weitere Instanzen existieren).
+        # Prefix-Kandidaten zählen nur, wenn es keinen exakten Treffer gibt.
+        local -a exact=()
+        mapfile -t exact < <(ct_ids_by_hostname "$CT_HOSTNAME")
+        if [[ ${#exact[@]} -ge 1 ]]; then
+            candidates=("${exact[@]}")
+        else
+            mapfile -t candidates < <(instance_candidate_ids)
+        fi
     fi
     if [[ ${#candidates[@]} -eq 0 ]]; then
         return 1
