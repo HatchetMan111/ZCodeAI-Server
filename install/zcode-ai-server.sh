@@ -38,6 +38,9 @@ NODE_VERSION="24.14.0"      # vom Harness geforderte Node-Version (mise.toml) �
 CT_ID=""                    # leer = automatisch nächste freie ID ab ID_SCAN_START
 ID_SCAN_START=200
 CT_HOSTNAME="zcode-ai-server"
+INSTANCE_NAME=""            # --instance NAME: Hostname wird zcode-ai-server-NAME (zweite Instanz)
+HOSTNAME_EXPLICIT=false     # --hostname/--instance angegeben? (Auto-Suffix der 2. Instanz nur ohne explizite Wahl)
+RESOLVED_CT_ID=""           # Ziel-CT aus resolve_target_ct (--update/--uninstall/--status)
 CT_STORAGE="local-lvm"
 CT_ROOTFS=32                # GB – Repo + node_modules + Dist + Workspaces
 CT_CORES=4                  # Build im CT (vite/rolldown/tsc)
@@ -150,6 +153,80 @@ find_ct_id_by_hostname() {
     pct list 2>/dev/null | awk -v h="$CT_HOSTNAME" '$NF==h {print $1; exit}'
 }
 
+# Alle CT-IDs mit exakt diesem Hostnamen (eine pro Zeile)
+ct_ids_by_hostname() {
+    pct list 2>/dev/null | awk -v h="$1" '$NF==h {print $1}'
+}
+
+hostname_taken() {
+    [[ -n "$(ct_ids_by_hostname "$1" | head -1)" ]]
+}
+
+# Nächster freier Hostname zur Basis: <basis>-2, <basis>-3, ... (für die Auto-Instanz)
+next_free_hostname() {
+    local n=2 cand
+    while true; do
+        cand="${1}-${n}"
+        if ! hostname_taken "$cand"; then
+            printf '%s' "$cand"
+            return 0
+        fi
+        n=$((n + 1))
+    done
+}
+
+# Alle Kandidaten einer Basis: exakter Hostname + Instanzen <basis>-*
+# (nur ohne explizite Hostname-Wahl sinnvoll – s. resolve_target_ct)
+instance_candidate_ids() {
+    pct list 2>/dev/null | awk -v h="$CT_HOSTNAME" '$NF==h || index($NF, h"-")==1 {print $1}'
+}
+
+# Ziel-CT für --update/--uninstall(/--status mit --id) auflösen → RESOLVED_CT_ID.
+# Explizites --id gewinnt; explizites --hostname/--instance zählt exakt; sonst
+# exakt+Instanzen der Basis. Rückgabe 1 = nichts gefunden (Aufrufer meldet).
+# Bei Mehrdeutigkeit bricht die Funktion mit Auswahl-Hinweis ab.
+resolve_target_ct() {
+    local label="${1:-Update}"
+    if [[ -n "$CT_ID" ]]; then
+        local found_host
+        found_host=$(pct list 2>/dev/null | awk -v id="$CT_ID" '$1==id {print $NF; exit}')
+        if [[ -z "$found_host" ]]; then
+            die "Container-ID $CT_ID existiert nicht (pct list prüfen)."
+        fi
+        RESOLVED_CT_ID="$CT_ID"
+        CT_HOSTNAME="$found_host"
+        return 0
+    fi
+    local -a candidates=()
+    if $HOSTNAME_EXPLICIT; then
+        mapfile -t candidates < <(ct_ids_by_hostname "$CT_HOSTNAME")
+    else
+        mapfile -t candidates < <(instance_candidate_ids)
+    fi
+    if [[ ${#candidates[@]} -eq 0 ]]; then
+        return 1
+    fi
+    if [[ ${#candidates[@]} -gt 1 ]]; then
+        local listing=""
+        local cid chost
+        for cid in "${candidates[@]}"; do
+            chost=$(pct list 2>/dev/null | awk -v id="$cid" '$1==id {print $NF; exit}')
+            listing+="  CT $cid ($chost)
+"
+        done
+        die "Mehrere Server-Instanzen gefunden – bitte gezielt wählen:\n${listing}  Diese Instanz gezielt ansprechen:  ${ONE_LINER} --${label} --instance NAME   oder   --id <CT-ID>"
+    fi
+    RESOLVED_CT_ID="${candidates[0]}"
+    # Echten Hostnamen übernehmen (z. B. Auto-Instanz zcode-ai-server-2)
+    local real_host
+    real_host=$(pct list 2>/dev/null | awk -v id="$RESOLVED_CT_ID" '$1==id {print $NF; exit}')
+    if [[ -n "$real_host" && "$real_host" != "$CT_HOSTNAME" ]]; then
+        info "Instanz '$real_host' (CT $RESOLVED_CT_ID) gewählt."
+        CT_HOSTNAME="$real_host"
+    fi
+    return 0
+}
+
 get_ct_ip() {
     # Grube (pipefail): bei pct-exec-Fehlschlag stirbt die Substitution –
     # deshalb || true INNERHALB von $().
@@ -244,7 +321,8 @@ parse_args() {
     while [[ $i -lt ${#args[@]} ]]; do
         case "${args[$i]}" in
             --id)            CT_ID="${args[$((i+1))]:-}"; i=$((i+2)) ;;
-            --hostname)      CT_HOSTNAME="${args[$((i+1))]:-}"; i=$((i+2)) ;;
+            --hostname)      CT_HOSTNAME="${args[$((i+1))]:-}"; HOSTNAME_EXPLICIT=true; i=$((i+2)) ;;
+            --instance)      INSTANCE_NAME="${args[$((i+1))]:-}"; i=$((i+2)) ;;
             --storage)       CT_STORAGE="${args[$((i+1))]:-}"; i=$((i+2)) ;;
             --rootfs)        CT_ROOTFS="${args[$((i+1))]:-}"; i=$((i+2)) ;;
             --cores)         CT_CORES="${args[$((i+1))]:-}"; i=$((i+2)) ;;
@@ -272,6 +350,28 @@ parse_args() {
             *) die "Unbekannte Option: ${args[$i]}  (–help zeigt alle Optionen)" ;;
         esac
     done
+    # --instance NAME → Hostname zcode-ai-server-NAME (bereinigt, klein, nur [a-z0-9-])
+    if [[ -n "$INSTANCE_NAME" ]]; then
+        local clean_inst
+        if ! clean_inst=$(sanitize_instance_name "$INSTANCE_NAME"); then
+            die "--instance '$INSTANCE_NAME' ist ungültig (nach Bereinigung leer – Buchstaben/Ziffern/- erlaubt)."
+        fi
+        CT_HOSTNAME="zcode-ai-server-${clean_inst}"
+        HOSTNAME_EXPLICIT=true
+        if [[ ${#CT_HOSTNAME} -gt 63 ]]; then
+            die "Hostname '$CT_HOSTNAME' ist zu lang (max. 63 Zeichen) – kürzeren --instance-Namen wählen."
+        fi
+    fi
+}
+
+# Instanzname für --instance bereinigen: klein, nur [a-z0-9-], Bindestriche am Rand weg.
+# Gibt den bereinigten Namen aus; Exit 1, wenn danach nichts übrig ist.
+sanitize_instance_name() {
+    local clean
+    clean=$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]' \
+        | LC_ALL=C sed -e 's/[^a-z0-9-]/-/g' -e 's/-\{2,\}/-/g' -e 's/^-//' -e 's/-$//')
+    [[ -n "$clean" ]] || return 1
+    printf '%s' "$clean"
 }
 
 print_help() {
@@ -283,6 +383,8 @@ Installation:   bash -c "\$(wget -qLO - https://raw.githubusercontent.com/${REPO
 Optionen (hinter dem schließenden Anführungszeichen anhängen, z. B. ... " --id 210):
   --id ID          Container-ID (Default: nächste freie ab 200)
   --hostname NAME  Container-Hostname (Default: zcode-ai-server)
+  --instance NAME  Benannte Instanz: Hostname wird zcode-ai-server-NAME (zweite Instanz,
+                   eigener CT/Token/Workspaces; bei --update/--status/--uninstall mitgeben)
   --storage NAME   Storage für rootfs (Default: local-lvm)
   --rootfs GB      Disk-Größe (Default: 32 – Repo + node_modules + Workspaces)
   --cores N        vCPUs (Default: 4 – Build im Container!)
@@ -511,6 +613,7 @@ if [[ ! -s /opt/zcode-ai/data/access-token ]]; then
     openssl rand -hex 16 > /opt/zcode-ai/data/access-token
 fi
 chmod 600 /opt/zcode-ai/data/access-token
+printf '%s\n' "${PORT}" > /opt/zcode-ai/data/backend-port
 ACCESS_TOKEN=\$(cat /opt/zcode-ai/data/access-token)
 
 # Backend-Bind: mit HTTPS (ohne --http-lan) nur lokal – der einzige Eingang ist
@@ -806,6 +909,7 @@ print_summary() {
 
     echo ""
     echo -e "  ${GREEN}${BOLD}════════════════════════════════════════════════════════════${NC}"
+    echo -e "  ${GREEN}  🖥 Instanz:   ${CT_HOSTNAME} (CT ${CT_ID})${NC}"
     if [[ "$HTTPS_ENABLED" == "true" ]]; then
         echo -e "  ${GREEN}${BOLD}══ HTTPS aktiv (Caddy-Proxy) ══════════════════════════════${NC}"
         echo -e "  ${GREEN}  🔐 Web-UI:    $(https_base_url "$ct_ip")/?token=${access_token}${NC}"
@@ -853,6 +957,9 @@ print_summary() {
     echo "  Token:     pct exec ${CT_ID} -- cat /opt/zcode-ai/data/access-token"
     echo "  Logs:      pct exec ${CT_ID} -- journalctl -u zcode-ai-server -f"
     echo ""
+    if [[ "$CT_HOSTNAME" != "zcode-ai-server" ]]; then
+        warn "Instanz '$CT_HOSTNAME' ist ein eigener Container (CPU/RAM/IP/Token/Workspaces getrennt) – Hostkapazität beachten."
+    fi
     warn "Hinweis: der Agent führt Befehle IM CONTAINER aus (Isolation durch LXC)."
     warn "Port ${PORT} nicht ohne Absicherung ins Internet exposen."
 }
@@ -869,9 +976,13 @@ do_install() {
         die "pct nicht gefunden – das Script muss auf einem Proxmox-VE-Host laufen."
     fi
 
-    # Bereits vorhanden? ALLE Treffer listen (doppelte Hostnamen = Warnfall)
+    # Bereits vorhanden? ALLE Treffer listen (doppelte Hostnamen = Warnfall).
+    # Zweite Instanz ist ausdrücklich erwünscht: ohne explizit gewählten Hostnamen
+    # bekommt die neue Instanz automatisch die nächste freie Nummer
+    # (zcode-ai-server-2, -3, ...). Explizit per --hostname/--instance gewählt und
+    # schon vorhanden → abbrechen und --update/--force anbieten.
     local all_ids existing
-    all_ids=$(pct list 2>/dev/null | awk -v h="$CT_HOSTNAME" '$NF==h {print $1}' | tr '\n' ' ' | sed 's/ $//')
+    all_ids=$(ct_ids_by_hostname "$CT_HOSTNAME" | tr '\n' ' ' | sed 's/ $//')
     if [[ -n "$all_ids" ]]; then
         existing=${all_ids%% *}
         if [[ "$all_ids" == *" "* ]]; then
@@ -884,8 +995,15 @@ do_install() {
             warn "ALLE Workspaces/Sessions in diesem Container gehen verloren!"
             pct stop "$existing" || true
             pct destroy "$existing" --purge
+        elif $HOSTNAME_EXPLICIT; then
+            die "Container $all_ids mit Hostname '$CT_HOSTNAME' existiert bereits.\n  Update dieser Instanz (Daten bleiben):  ${ONE_LINER} --update --hostname $CT_HOSTNAME\n  Andere Instanz anlegen:            ${ONE_LINER} --instance NAME\n  Neu aufsetzen (löscht CT $existing):   ${ONE_LINER} --force --hostname $CT_HOSTNAME"
         else
-            die "Container $all_ids mit Hostname '$CT_HOSTNAME' existiert bereits.\n  Update (dasselbe CT, Daten bleiben):  ${ONE_LINER} --update\n  Neu aufsetzen (löscht CT, wählt nächste freie ID):  ${ONE_LINER} --force\n  Doppelte manuell räumen:  pct stop <ID> && pct destroy <ID> --purge"
+            local new_hostname
+            new_hostname=$(next_free_hostname "$CT_HOSTNAME")
+            info "Container $existing ('$CT_HOSTNAME') existiert schon – lege eine weitere Instanz als '$new_hostname' an."
+            info "Die neue Instanz bekommt eigene CT-ID, IP, Token und Workspaces."
+            info "Tipp: gezielt benennen mit --instance NAME (z. B. --instance kunde2); dann auch für --update/--status/--uninstall mitgeben."
+            CT_HOSTNAME="$new_hostname"
         fi
     fi
 
@@ -949,10 +1067,10 @@ do_update() {
     header "🔄 Update ZCode AI Server (neu bauen @ ${ZCODE_VERSION})"
 
     local ct_id
-    ct_id=$(find_ct_id_by_hostname || true)
-    if [[ -z "$ct_id" ]]; then
-        die "Kein Container mit Hostname '$CT_HOSTNAME' gefunden.\n  Erst installieren:  ${ONE_LINER}"
+    if ! resolve_target_ct "update"; then
+        die "Kein Container mit Hostname '$CT_HOSTNAME' (oder Instanz davon) gefunden.\n  Erst installieren:  ${ONE_LINER}   |   gezielt:  --instance NAME / --hostname NAME / --id CT-ID"
     fi
+    ct_id="$RESOLVED_CT_ID"
     CT_ID="$ct_id"
 
     ensure_ct_running "$ct_id"
@@ -985,11 +1103,11 @@ do_uninstall() {
     header "🗑️  Deinstalliere ZCode AI Server"
 
     local ct_id
-    ct_id=$(find_ct_id_by_hostname || true)
-    if [[ -z "$ct_id" ]]; then
-        warn "Kein Container mit Hostname '$CT_HOSTNAME' gefunden – nichts zu tun."
+    if ! resolve_target_ct "uninstall"; then
+        warn "Kein Container mit Hostname '$CT_HOSTNAME' (oder Instanz davon) gefunden – nichts zu tun."
         return 0
     fi
+    ct_id="$RESOLVED_CT_ID"
     CT_ID="$ct_id"
 
     warn "Container $ct_id ($CT_HOSTNAME) wird GESTOPPT und GELÖSCHT."
@@ -1010,23 +1128,25 @@ do_uninstall() {
 }
 
 # ── Status ─────────────────────────────────────────────────────────────────
-do_status() {
-    header "📊 Status ZCode AI Server"
-
-    local ct_id
-    ct_id=$(find_ct_id_by_hostname || true)
-    if [[ -z "$ct_id" ]]; then
-        warn "Kein Container mit Hostname '$CT_HOSTNAME' gefunden."
-        info "Installieren:  ${ONE_LINER}"
-        return 0
-    fi
+# Status einer einzelnen Instanz. Der Backend-Port kommt – falls vorhanden –
+# aus dem Marker des CT (Instanzen können mit --port abweichen), sonst Default.
+print_ct_status() {
+    local ct_id="$1" inst_host="${2:-$CT_HOSTNAME}"
     CT_ID="$ct_id"
+    info "Instanz '$inst_host' (CT $ct_id):"
+
+    local PORT="$PORT"
+    local bp=""
+    bp=$(pct exec "$ct_id" -- cat /opt/zcode-ai/data/backend-port 2>/dev/null || true)
+    if [[ "$bp" =~ ^[0-9]+$ ]]; then
+        PORT="$bp"
+    fi
 
     pct list 2>/dev/null | awk -v id="$ct_id" '$1==id {print "Container:  " $1 " (" $2 ") – " $3 " – " $4 " – " $5}'
     # --status startet einen gestoppten Container NICHT – nur melden.
     if ! pct status "$ct_id" 2>/dev/null | grep -q "status: running"; then
         warn "Container ist gestoppt – Web-UI/Service nicht erreichbar."
-        info "Starten:  pct start $ct_id   |   Update inkl. Start:  ${ONE_LINER} --update"
+        info "Starten:  pct start $ct_id   |   Update inkl. Start:  ${ONE_LINER} --update --hostname $inst_host"
         return 0
     fi
     if pct exec "$ct_id" -- systemctl is-active --quiet zcode-ai-server.service 2>/dev/null; then
@@ -1083,6 +1203,38 @@ do_status() {
     local harness
     harness=$(pct exec "$ct_id" -- sh -c '/opt/node24/bin/node /opt/zcode-ai/runtime/current/bin/zcode.mjs --version 2>/dev/null || echo unbekannt' 2>/dev/null || true)
     info "Harness:   zcode ${harness:-unbekannt} (zai-org/ZCode)"
+}
+
+do_status() {
+    header "📊 Status ZCode AI Server"
+
+    # Ziele sammeln: explizites --id/--hostname/--instance → genau diese Instanz;
+    # sonst alle Instanzen der Basis (Standard + Auto-/Named-Instanzen) nacheinander.
+    local -a targets=()
+    if [[ -n "$CT_ID" ]]; then
+        if resolve_target_ct "status"; then
+            targets=("$RESOLVED_CT_ID")
+        fi
+    elif $HOSTNAME_EXPLICIT; then
+        mapfile -t targets < <(ct_ids_by_hostname "$CT_HOSTNAME")
+    else
+        mapfile -t targets < <(instance_candidate_ids)
+    fi
+    if [[ ${#targets[@]} -eq 0 ]]; then
+        warn "Kein Container mit Hostname '$CT_HOSTNAME' (oder Instanz davon) gefunden."
+        info "Installieren:  ${ONE_LINER}"
+        return 0
+    fi
+    if [[ ${#targets[@]} -gt 1 ]]; then
+        info "${#targets[@]} Instanzen gefunden – Status pro Instanz (gezielt: --instance NAME oder --id <CT-ID>)."
+        echo ""
+    fi
+    local tid thost
+    for tid in "${targets[@]}"; do
+        thost=$(pct list 2>/dev/null | awk -v id="$tid" '$1==id {print $NF; exit}')
+        print_ct_status "$tid" "${thost:-$CT_HOSTNAME}"
+        echo ""
+    done
 }
 
 # ── Main ───────────────────────────────────────────────────────────────────

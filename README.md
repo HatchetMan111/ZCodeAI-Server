@@ -121,6 +121,36 @@ Was der HTTPS-Modus auf dem iPhone konkret repariert:
 - **Session-Cookie:** Das Token-Cookie bekommt hinter dem Proxy das `Secure`-Flag (Patch 0004) – iOS sendet es nur noch über TLS.
 - **Layout:** `viewport-fit=cover` + 16px-Mindestschrift in Eingabefeldern auf Touch-Geräten – kein Auto-Zoom beim Tippen ins Chat-Feld, kein Sprung unter Notch/Dynamic Island; „Zum Home-Bildschirm" startet als Standalone-Web-App.
 
+## 🖥️ Zweite (und weitere) Instanz aufsetzen
+
+Jede Instanz ist ein eigener Container mit eigener CT-ID, IP, eigenem Access-Token, eigenen Workspaces und (mit `--https`) eigener Caddy-CA – nichts wird zwischen Instanzen geteilt oder überschrieben.
+
+**Einfachster Weg:** den Einzeiler ein zweites Mal laufen lassen (ohne `--force`). Existiert `zcode-ai-server` schon, legt der Installer die neue Instanz automatisch als `zcode-ai-server-2` an (weiter: `-3`, `-4`, …):
+
+```bash
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/ZCodeAI-Server/main/install/zcode-ai-server.sh)" --https
+```
+
+**Mit eigenem Namen** (`--instance NAME` → Hostname `zcode-ai-server-NAME`, wird auf Kleinbuchstaben/`a-z0-9-` bereinigt; alternativ freier `--hostname NAME`):
+
+```bash
+... " --instance kunde2 --https
+... " --instance kunde2 --memory 4096 --cores 2
+```
+
+**Verwalten:** `--update`, `--status` und `--uninstall` sprechen genau die Instanz an, die per `--instance`/`--hostname`/`--id <CT-ID>` gewählt wird:
+
+```bash
+... " --instance kunde2 --status      # nur diese Instanz
+... " --status                        # ohne Auswahl: Status aller Instanzen
+... " --instance kunde2 --update
+... " --instance kunde2 --uninstall
+```
+
+Ohne Auswahl und mit mehreren Instanzen fordern `--update`/`--uninstall` eine gezielte Wahl (`--instance` oder `--id`) und listen die vorhandenen Instanzen – damit nichts versehentlich im falschen Container passiert. `--force` löscht nur weiterhin den Container mit *genau* dem gewählten Hostnamen.
+
+> Ressourcen: Jede Instanz belegt die vollen Container-Ressourcen (Default 4 vCPU / 8 GB / 32 GB). Für weitere Instanzen `--cores`/`--memory`/`--rootfs` entsprechend kleiner wählen. Im Domain-Modus braucht jede Instanz ihre eigene Domain (eigenes Let's-Encrypt-Zertifikat).
+
 ## 🩹 Was die Patches beheben
 
 Der Installer klont upstream `v3.17.2` unverändert und wendet danach
@@ -208,6 +238,7 @@ Browser (LAN) ──http──▶ LXC "zcode-ai-server" (Debian 12, unprivileged
 | iPhone/Safari: Zertifikatswarnung oder Seite lädt nicht (LAN-CA-Modus) | Caddy-CA ist auf dem iPhone noch nicht vertraut → `root.crt` aus `/root/.local/share/caddy/pki/authorities/local/` übertragen, Profil installieren **und** in Einstellungen → Allgemein → Info → Zertifikatvertrauen aktivieren |
 | ZCodeConnect lädt nicht / bleibt weiß | In der App muss die **https**-URL inkl. `?token=…` stehen (nicht `http://`). Im LAN-CA-Modus zusätzlich die Caddy-CA im iOS-Profil vertrauen (s. o.). Logs: `pct exec <ID> -- journalctl -u caddy -e` |
 | Domain-Modus: Zertifikat kommt nicht, `--verify` meldet HTTPS-Fehler | DNS zeigt nicht auf den CT oder Port 80/443 ist aus dem Internet nicht erreichbar (Let's Encrypt braucht Port 80). Logs: `pct exec <ID> -- journalctl -u caddy -e` |
+| `--update` fragt nach einer Auswahl / „Mehrere Instanzen" | Es laufen mehrere ZCodeAI-Server-CTs – gezielt mit `--instance NAME` oder `--id <CT-ID>` auswählen (die Meldung listet alle Instanzen) |
 | Nach `--update` ist HTTPS weg | `--update` ohne HTTPS-Optionen übernimmt den Modus aus dem CT (Marker-Datei). Sobald eine HTTPS-Option im Aufruf steht, gilt der neue Aufruf; zum Abschalten explizit `--no-https` angeben (Caddy wird dann deaktiviert, HTTP-LAN wieder aktiv) |
 
 ## ⚠️ Haftung
