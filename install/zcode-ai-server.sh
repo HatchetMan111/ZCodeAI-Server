@@ -485,13 +485,19 @@ https_base_url() {
     fi
 }
 
-# Host für die HTTPS-Probe (muss zur Site im Caddyfile passen; Domain oder CT-IP)
+# Host für die HTTPS-Probe (muss zur Site im Caddyfile passen).
+# Im LAN-Modus bewusst der CT-HOSTNAME statt der IP: Das curl im Container
+# scheitert mit IP-literal-SNI am TLS-Handshake (GnuTLS-Alert, Live-Lauf
+# CT 200), obwohl IP-HTTPS von außen (Safari/WebKit, Host-curl) einwandfrei
+# funktioniert. Hostname steht in interner wie Cert-Site immer mit drin.
 https_probe_host() {
-    local ip="$1"
+    local fallback_host="${2:-}"
     if [[ -n "$HTTPS_DOMAIN" ]]; then
         echo "$HTTPS_DOMAIN"
+    elif [[ -n "$fallback_host" ]]; then
+        echo "$fallback_host"
     else
-        echo "$ip"
+        echo "$CT_HOSTNAME"
     fi
 }
 
@@ -886,7 +892,7 @@ verify_installation() {
     # kann die erste Let's-Encrypt-Ausstellung etwas dauern → großzügig pollen.
     if [[ "$HTTPS_ENABLED" == "true" ]]; then
         local https_host https_tries=0
-        https_host=$(https_probe_host "$(get_ct_ip "$ct_id")")
+        https_host=$(https_probe_host "$(get_ct_ip "$ct_id")" "$CT_HOSTNAME")
         while true; do
             if out=$(https_stack_probe "$ct_id" "$https_host" 2>&1); then
                 echo "$out"
@@ -1201,7 +1207,7 @@ print_ct_status() {
             else
                 err "HTTPS:       Caddy läuft NICHT (Logs: pct exec $ct_id -- journalctl -u caddy -e)"
             fi
-            if out=$(https_stack_probe "$ct_id" "$(https_probe_host "$ip")" 2>&1); then
+            if out=$(https_stack_probe "$ct_id" "$(https_probe_host "$ip" "$inst_host")" 2>&1); then
                 echo "$out"
                 ok "HTTPS-Stack: UI + API (nur mit Token) + wss in Ordnung"
             else
