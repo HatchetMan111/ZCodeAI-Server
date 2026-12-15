@@ -572,6 +572,8 @@ grep -q "insecureContextCryptoPolyfill" packages/web/src/main.tsx
 grep -q "createDirectory" packages/services/src/project/contract.ts
 grep -q "isSecureLiteRequest" packages/server/src/http.ts
 grep -q "viewport-fit=cover" packages/web/index.html
+grep -q "window.innerWidth >= 768" packages/ui/src/hooks/useAppPanels.ts
+grep -q "web-sidebar-toggle" packages/ui/src/DesktopTopOverlay.tsx
 echo "    Patches angewendet und geprüft"
 
 echo ">>> Workspace-Abhängigkeiten installieren (gefiltert – ohne Desktop/Electron) ..."

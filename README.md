@@ -154,7 +154,7 @@ Ohne Auswahl und mit mehreren Instanzen fordern `--update`/`--uninstall` eine ge
 ## 🩹 Was die Patches beheben
 
 Der Installer klont upstream `v3.17.2` unverändert und wendet danach
-`patches/0001`–`0004` an (Details: [`patches/README.md`](patches/README.md)):
+`patches/0001`–`0005` an (Details: [`patches/README.md`](patches/README.md)):
 
 | Patch | Vorher (im Browser reproduziert) |
 | --- | --- |
@@ -162,6 +162,7 @@ Der Installer klont upstream `v3.17.2` unverändert und wendet danach
 | `0002-insecure-context-crypto` | LAN: „Failed to send. Try again later." (Draft-Session scheitert an fehlendem `crypto.randomUUID`) |
 | `0003-create-directory` | Kein Weg, im Ordner-Dialog einen Ordner anzulegen |
 | `0004-ios-https` | Token-Cookie ohne `Secure`-Flag hinter HTTPS-Proxy; iOS-Safari zoomt beim Tippen ins Chat-Feld, Home-Screen-Start ohne Standalone-Verhalten |
+| `0005-mobile-sidebar` | Linke Sidebar (≥264px) verdeckt auf dem iPhone den Chat – Eingabefeld/Senden unbenutzbar; kein Ein-/Ausblend-Button im Web-Modus |
 
 Der Installer prüft nach dem Anwenden Marker in den Zieldateien und bricht bei
 einem nicht passenden Patch mit Exit 11 ab, statt eine kaputte UI auszuliefern.
@@ -236,6 +237,7 @@ Browser (LAN) ──http──▶ LXC "zcode-ai-server" (Debian 12, unprivileged
 | Anhänge lassen sich nicht hochladen/einfügen | `http://<IP>` ist kein Secure Context → Installer mit `--https` installieren oder SSH-Tunnel auf `localhost` (siehe oben) |
 | Nach Reload ist kein Projekt ausgewählt | Der Composer zeigt „Select project" – Projekt einmal im Menü wählen |
 | Service startet endlos neu, UI antwortet 000 (HTTPS-Modus) | Harness ruft beim Localhost-Start `xdg-open` auf – fehlte im CT → Crash-Loop (`spawn xdg-open ENOENT` im Journal). Fix im Installer (xdg-utils wird installiert); bei Altinstallationen: `pct exec <ID> -- apt-get install -y xdg-utils && pct exec <ID> -- systemctl restart zcode-ai-server` |
+| Auf dem iPhone verdeckt die linke Sidebar den Chat / kein Panel-Button | Stand vor Patch 0005 → `--update` ausführen (Sidebar startet mobil eingeklappt, PanelLeft-Button oben links blendet sie ein/aus). Danach Safari-Tab komplett schließen und neu öffnen (Cache) |
 | iPhone/Safari: Zertifikatswarnung oder Seite lädt nicht (LAN-CA-Modus) | Caddy-CA ist auf dem iPhone noch nicht vertraut → `root.crt` aus `/root/.local/share/caddy/pki/authorities/local/` übertragen, Profil installieren **und** in Einstellungen → Allgemein → Info → Zertifikatvertrauen aktivieren |
 | ZCodeConnect lädt nicht / bleibt weiß | In der App muss die **https**-URL inkl. `?token=…` stehen (nicht `http://`). Im LAN-CA-Modus zusätzlich die Caddy-CA im iOS-Profil vertrauen (s. o.). Logs: `pct exec <ID> -- journalctl -u caddy -e` |
 | Domain-Modus: Zertifikat kommt nicht, `--verify` meldet HTTPS-Fehler | DNS zeigt nicht auf den CT oder Port 80/443 ist aus dem Internet nicht erreichbar (Let's Encrypt braucht Port 80). Logs: `pct exec <ID> -- journalctl -u caddy -e` |

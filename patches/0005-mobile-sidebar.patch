@@ -1,0 +1,46 @@
+diff --git a/packages/ui/src/DesktopTopOverlay.tsx b/packages/ui/src/DesktopTopOverlay.tsx
+index 8360c880..cb315ef3 100644
+--- a/packages/ui/src/DesktopTopOverlay.tsx
++++ b/packages/ui/src/DesktopTopOverlay.tsx
+@@ -166,6 +166,21 @@ export function DesktopTopOverlay({
+               </DesktopTopOverlayActionButton>
+             )}
+ 
++            {/* Web-Modus (kein Desktop-Fenster): macOS-/Windows-/Linux-Zweige oben
++                greifen nicht – ohne diesen Button ließe sich die Sidebar weder
++                ein- noch ausblenden (auf dem Handy startet sie eingeklappt). */}
++            {!isMacDesktop && !usesCustomCaptionArea && (
++              <DesktopTopOverlayActionButton
++                title={toggleSidebarTitle}
++                shortcut={toggleSidebarShortcutLabel}
++                ariaLabel={toggleSidebarTitle}
++                testId="web-sidebar-toggle"
++                onClick={onToggleSidebar}
++              >
++                <SidebarToggleIcon className="size-4" />
++              </DesktopTopOverlayActionButton>
++            )}
++
+             {/* 远程控制移动端左上角空间有限，任务前进/后退在这里会与主操作拥挤重叠。*/}
+             {hideTaskNavigationButtons ? null : (
+               <>
+diff --git a/packages/ui/src/hooks/useAppPanels.ts b/packages/ui/src/hooks/useAppPanels.ts
+index 1bc98682..0af05205 100644
+--- a/packages/ui/src/hooks/useAppPanels.ts
++++ b/packages/ui/src/hooks/useAppPanels.ts
+@@ -226,7 +226,14 @@ export function useAppPanels(options: {
+   // 交互说明：侧栏显隐按钮放在 App 外层，而不是 Sidebar 内部。
+   // 这样即使侧栏被隐藏，入口也仍然留在左上角，不会出现"收起后没有地方再展开"的问题；
+   // 同时这里统一处理 macOS 红绿灯安全区，避免按钮和系统窗口控件重叠。
+-  const [isSidebarVisible, setIsSidebarVisible] = useState(true);
++  // Web-Modus (z. B. iPhone Safari): Auf schmalen Bildschirmen startet die
++  // Sidebar eingeklappt, sonst frisst sie mind. 264px der ~390px-Breite und
++  // Eingabefeld/Senden-Button bleiben unbenutzbar. Die vorhandene
++  // Auto-Einklapp-Logik greift nur beim Fenster-Resize, nicht beim ersten
++  // Laden – daher der Startzustand hier. Desktop bleibt wie bisher offen.
++  const [isSidebarVisible, setIsSidebarVisible] = useState(
++    () => typeof window === "undefined" || window.innerWidth >= 768,
++  );
+   const [browserNavigationRequest, setBrowserNavigationRequest] =
+     useState<BrowserNavigationRequest | null>(null);
+   const [allRecentClosedSidePaneTabs, setAllRecentClosedSidePaneTabs] = useState<

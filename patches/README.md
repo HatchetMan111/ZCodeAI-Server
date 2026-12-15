@@ -1,6 +1,6 @@
 # Patches für zai-org/ZCode v3.17.2
 
-Der Installer klont upstream **exakt** `v3.17.2` und wendet danach diese vier
+Der Installer klont upstream **exakt** `v3.17.2` und wendet danach diese fünf
 Patches an (`git apply`, direkt nach dem Clone). Sie beheben Fehler, ohne
 die der Web-Modus nicht benutzbar ist – die ersten drei wurden reproduziert und nach
 dem Fix im echten Browser (Playwright, LAN-IP **und** `127.0.0.1`) gegengeprüft;
@@ -101,6 +101,35 @@ Die WebSocket-URL der UI ist bereits protokollbewusst (`wss://` bei
 HTTPS-Seiten) – über den Caddy-Proxy terminiert der Upgrade dann auf `wss`.
 Der Installer verifiziert das (101 über HTTPS) und prüft die Patch-Marker
 `isSecureLiteRequest` / `viewport-fit=cover` wie bei den anderen Patches.
+
+## 0005-mobile-sidebar.patch
+
+**Symptom:** Auf dem iPhone (Safari wie ZCodeConnect) steht die linke Sidebar
+(„New task"/Aufgabenliste, mind. 264px breit) immer offen – bei ~390px
+Display bleiben nur ~126px für den Chat: tippen und absenden ist praktisch
+unmöglich. Ein-/Ausblend-Button fehlt im Web-Modus komplett.
+
+**Ursachen:**
+
+- `useAppPanels` initialisiert `isSidebarVisible` hart mit `true`. Die
+  vorhandene Auto-Einklapp-Logik in `WorkspaceShellLayout` läuft nur im
+  Fenster-Resize-Handler (debounced), **nicht** beim ersten Laden.
+- In `DesktopTopOverlay` wird der PanelLeft-Toggle nur für macOS
+  (`isMacDesktop`) und Windows/Linux-Caption-Areas gerendert; im Web-Modus
+  (`isDesktop` falsch) gibt es gar keinen Button, um die Sidebar zu steuern.
+
+**Fix:**
+
+- `packages/ui/src/hooks/useAppPanels.ts`: Lazy Initializer –
+  `window.innerWidth >= 768` entscheidet den Startwert (Desktop unverändert
+  offen, Handy startet eingeklappt; bei fehlendem `window` offen).
+- `packages/ui/src/DesktopTopOverlay.tsx`: zusätzlicher Toggle-Button
+  (`testId="web-sidebar-toggle"`) für den Fall, dass weder macOS- noch
+  Custom-Caption-Zweig greift (Web/Mobile) – Sidebar lässt sich damit
+  jederzeit ein-/ausblenden.
+
+Der Installer prüft die Marker `window.innerWidth >= 768` und
+`web-sidebar-toggle` wie bei den anderen Patches.
 
 ## Patch erneuern (neue ZCODE_VERSION)
 
